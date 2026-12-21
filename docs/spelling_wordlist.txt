@@ -1293,6 +1293,7 @@ orm
 os
 OSS
 oss
+Ossie
 ot
 Otari
 OTel
