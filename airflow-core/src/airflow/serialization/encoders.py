@@ -27,6 +27,7 @@ import pendulum
 
 from airflow._shared.module_loading import qualname
 from airflow._shared.serialization import CLASSNAME, DATA, VERSION
+from airflow._shared.timezones.timezone import coerce_datetime, convert_to_utc
 from airflow.models.deadline import DAGRUN_CREATED_TIMING, EVALUATION_TIMING_FIELD
 from airflow.partition_mappers.base import PartitionMapper as CorePartitionMapper
 from airflow.partition_mappers.wait_policy import WaitPolicy as CoreWaitPolicy
@@ -166,6 +167,32 @@ def encode_run_immediately(value: bool | datetime.timedelta) -> bool | float:
     if isinstance(value, datetime.timedelta):
         return value.total_seconds()
     return value
+
+
+def encode_delta_trigger(
+    *,
+    delta: datetime.timedelta | relativedelta,
+    interval: datetime.timedelta | relativedelta,
+    anchor: datetime.datetime | None,
+    late_start_grace: datetime.timedelta | None,
+) -> dict[str, Any]:
+    """
+    Encode the arguments of a ``DeltaTriggerTimetable``.
+
+    The optional arguments are only included when they are set. Otherwise, the
+    output would change for existing Dags, and create a new version of each.
+    """
+    encoded: dict[str, Any] = {"delta": encode_interval(delta), "interval": encode_interval(interval)}
+    if anchor is not None:
+        anchor = coerce_datetime(anchor)
+        # Keep the timezone name in addition to the time, since an offset loses the DST rules.
+        encoded["anchor"] = {
+            "datetime": convert_to_utc(anchor).isoformat(),
+            "timezone": encode_timezone(anchor.tzinfo),  # type: ignore[arg-type]  # Raises if unsupported.
+        }
+    if late_start_grace is not None:
+        encoded["late_start_grace"] = late_start_grace.total_seconds()
+    return encoded
 
 
 def encode_trigger(trigger: BaseEventTrigger | dict):
@@ -468,10 +495,12 @@ class _Serializer:
 
     @serialize_timetable.register
     def _(self, timetable: DeltaTriggerTimetable) -> dict[str, Any]:
-        return {
-            "delta": encode_interval(timetable.delta),
-            "interval": encode_interval(timetable.interval),
-        }
+        return encode_delta_trigger(
+            delta=timetable.delta,
+            interval=timetable.interval,
+            anchor=timetable.anchor,
+            late_start_grace=timetable.late_start_grace,
+        )
 
     @serialize_timetable.register
     def _(self, timetable: MultipleCronTriggerTimetable) -> dict[str, Any]:

@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import datetime
+import json
 import typing
+from zoneinfo import ZoneInfo
 
 import dateutil.relativedelta
 import pendulum
@@ -28,7 +30,9 @@ from sqlalchemy import select
 from airflow._shared.timezones.timezone import utc
 from airflow.exceptions import AirflowTimetableInvalid
 from airflow.models import DagModel
-from airflow.sdk import CronPartitionTimetable
+from airflow.sdk import CronPartitionTimetable, DeltaTriggerTimetable as SdkDeltaTriggerTimetable
+from airflow.serialization.decoders import decode_timetable
+from airflow.serialization.encoders import encode_timetable
 from airflow.timetables.base import DagRunInfo, DataInterval, TimeRestriction, Timetable
 from airflow.timetables.trigger import (
     CronPartitionTimetable as CoreCronPartitionTimetable,
@@ -1203,3 +1207,371 @@ def test_cron_timetables_are_hashable():
     same = CronTriggerTimetable("0 0 * * *", timezone="UTC")
     assert timetable == same
     assert hash(timetable) == hash(same)
+
+
+PARIS = pendulum.timezone("Europe/Paris")
+# Winter time, so 09:00 in Paris is 08:00 UTC.
+GRID_ANCHOR = pendulum.datetime(2026, 12, 3, 9, tz=PARIS)
+
+
+def _paris(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> pendulum.DateTime:
+    return pendulum.datetime(year, month, day, hour, minute, tz=PARIS)
+
+
+def _next_run(
+    timetable: Timetable,
+    *,
+    last_run: pendulum.DateTime | None,
+    earliest: pendulum.DateTime | None = GRID_ANCHOR,
+    latest: pendulum.DateTime | None = None,
+    catchup: bool = False,
+) -> pendulum.DateTime | None:
+    info = timetable.next_dagrun_info(
+        last_automated_data_interval=None if last_run is None else DataInterval.exact(last_run),
+        restriction=TimeRestriction(earliest=earliest, latest=latest, catchup=catchup),
+    )
+    return None if info is None else info.run_after
+
+
+def _runs(timetable: Timetable, count: int, *, earliest: pendulum.DateTime) -> list[pendulum.DateTime]:
+    runs: list[pendulum.DateTime] = []
+    while len(runs) < count:
+        run = _next_run(timetable, last_run=runs[-1] if runs else None, earliest=earliest, catchup=True)
+        assert run is not None
+        runs.append(run)
+    return runs
+
+
+@pytest.mark.parametrize(
+    ("late_start_grace", "now", "expected"),
+    [
+        pytest.param(None, _paris(2026, 12, 13, 14, 37), _paris(2026, 12, 12, 9), id="no-grace"),
+        pytest.param(
+            datetime.timedelta(hours=1), _paris(2026, 12, 13, 14, 37), _paris(2026, 12, 15, 9), id="too-late"
+        ),
+        pytest.param(
+            datetime.timedelta(hours=1),
+            _paris(2026, 12, 12, 9, 59),
+            _paris(2026, 12, 12, 9),
+            id="within-grace",
+        ),
+        pytest.param(
+            datetime.timedelta(hours=1),
+            _paris(2026, 12, 12, 10),
+            _paris(2026, 12, 12, 9),
+            id="grace-boundary",
+        ),
+        pytest.param(
+            datetime.timedelta(hours=1), _paris(2026, 12, 12, 9), _paris(2026, 12, 12, 9), id="on-time"
+        ),
+    ],
+)
+def test_anchored_delta_stays_on_grid_after_pause(late_start_grace, now, expected):
+    """The Dag ran on 6 December, was then paused, and is unpaused at *now*."""
+    timetable = DeltaTriggerTimetable(
+        datetime.timedelta(days=3), anchor=GRID_ANCHOR, late_start_grace=late_start_grace
+    )
+    with time_machine.travel(now, tick=False):
+        run = _next_run(timetable, last_run=_paris(2026, 12, 6, 9))
+        assert run == expected
+        # The run after the late one is also on the grid.
+        assert _next_run(timetable, last_run=_paris(2026, 12, 12, 9)) == _paris(2026, 12, 15, 9)
+
+
+def test_unanchored_delta_moves_after_pause():
+    with time_machine.travel(_paris(2026, 12, 13, 14, 37), tick=False):
+        run = _next_run(DeltaTriggerTimetable(datetime.timedelta(days=3)), last_run=_paris(2026, 12, 6, 9))
+    assert run == _paris(2026, 12, 13, 14, 37)
+
+
+@time_machine.travel(_paris(2026, 12, 13, 14, 37), tick=False)
+def test_anchored_delta_catchup_runs_every_missed_point():
+    timetable = DeltaTriggerTimetable(
+        # The grace has no effect with catchup.
+        datetime.timedelta(days=3),
+        anchor=GRID_ANCHOR,
+        late_start_grace=datetime.timedelta(hours=1),
+    )
+    assert _runs(timetable, 5, earliest=GRID_ANCHOR) == [
+        _paris(2026, 12, day, 9) for day in (3, 6, 9, 12, 15)
+    ]
+
+
+@pytest.mark.parametrize("catchup", [True, False])
+@pytest.mark.parametrize(
+    ("earliest", "expected"),
+    [
+        pytest.param(_paris(2026, 12, 13), _paris(2026, 12, 15, 9), id="after-anchor"),
+        pytest.param(_paris(2026, 12, 15, 9), _paris(2026, 12, 15, 9), id="on-grid"),
+        pytest.param(_paris(2026, 11, 28), _paris(2026, 11, 30, 9), id="before-anchor"),
+    ],
+)
+def test_anchored_delta_first_run_is_first_point_after_start_date(catchup, earliest, expected):
+    timetable = DeltaTriggerTimetable(datetime.timedelta(days=3), anchor=GRID_ANCHOR)
+    with time_machine.travel(earliest, tick=False):
+        assert _next_run(timetable, last_run=None, earliest=earliest, catchup=catchup) == expected
+
+
+@pytest.mark.parametrize(
+    ("late_start_grace", "expected"),
+    [
+        pytest.param(None, _paris(2026, 12, 12, 9), id="no-grace"),
+        pytest.param(datetime.timedelta(hours=1), _paris(2026, 12, 15, 9), id="grace"),
+    ],
+)
+@pytest.mark.parametrize("catchup", [True, False])
+@time_machine.travel(_paris(2026, 12, 13, 14, 37), tick=False)
+def test_anchored_delta_first_run_without_start_date(catchup, late_start_grace, expected):
+    timetable = DeltaTriggerTimetable(
+        datetime.timedelta(days=3), anchor=GRID_ANCHOR, late_start_grace=late_start_grace
+    )
+    assert _next_run(timetable, last_run=None, earliest=None, catchup=catchup) == expected
+
+
+@time_machine.travel(_paris(2026, 12, 13, 14, 37), tick=False)
+def test_anchored_delta_respects_end_date():
+    timetable = DeltaTriggerTimetable(datetime.timedelta(days=3), anchor=GRID_ANCHOR)
+    last_run = _paris(2026, 12, 12, 9)
+    assert _next_run(timetable, last_run=last_run, latest=_paris(2026, 12, 15, 9)) == _paris(2026, 12, 15, 9)
+    assert _next_run(timetable, last_run=last_run, latest=_paris(2026, 12, 15, 8)) is None
+
+
+@pytest.mark.parametrize(
+    ("delta", "anchor", "expected"),
+    [
+        pytest.param(
+            datetime.timedelta(days=1),
+            _paris(2026, 3, 28, 9),
+            [_paris(2026, 3, 28, 9), _paris(2026, 3, 29, 9), _paris(2026, 3, 30, 9)],
+            id="days-keep-wall-clock-in-spring",
+        ),
+        pytest.param(
+            dateutil.relativedelta.relativedelta(days=1),
+            _paris(2026, 10, 24, 9),
+            [_paris(2026, 10, 24, 9), _paris(2026, 10, 25, 9), _paris(2026, 10, 26, 9)],
+            id="relativedelta-days-keep-wall-clock-in-autumn",
+        ),
+        pytest.param(
+            datetime.timedelta(days=1),
+            _paris(2026, 3, 28, 2, 30),
+            # 02:30 does not exist on 29 March. Only the run on that day moves.
+            [_paris(2026, 3, 28, 2, 30), _paris(2026, 3, 29, 3, 30), _paris(2026, 3, 30, 2, 30)],
+            id="missing-wall-clock-time",
+        ),
+        pytest.param(
+            datetime.timedelta(hours=12),
+            _paris(2026, 3, 28, 9),
+            [_paris(2026, 3, 28, 9), _paris(2026, 3, 28, 21), _paris(2026, 3, 29, 10)],
+            id="hours-count-elapsed-time",
+        ),
+        pytest.param(
+            dateutil.relativedelta.relativedelta(months=1),
+            _paris(2026, 1, 31, 9),
+            [_paris(2026, 1, 31, 9), _paris(2026, 2, 28, 9), _paris(2026, 3, 31, 9), _paris(2026, 4, 30, 9)],
+            id="month-end-does-not-drift",
+        ),
+        pytest.param(
+            dateutil.relativedelta.relativedelta(years=1),
+            _paris(2024, 2, 29, 9),
+            [_paris(2024, 2, 29, 9), _paris(2025, 2, 28, 9), _paris(2026, 2, 28, 9), _paris(2027, 2, 28, 9)],
+            id="leap-day",
+        ),
+        pytest.param(
+            datetime.timedelta(days=1),
+            pendulum.datetime(2011, 12, 29, 9, tz="Pacific/Apia"),
+            # Samoa skipped 30 December 2011.
+            [
+                pendulum.datetime(2011, 12, 29, 9, tz="Pacific/Apia"),
+                pendulum.datetime(2011, 12, 31, 9, tz="Pacific/Apia"),
+                pendulum.datetime(2012, 1, 1, 9, tz="Pacific/Apia"),
+            ],
+            id="skipped-calendar-day",
+        ),
+    ],
+)
+def test_anchored_delta_grid(delta, anchor, expected):
+    timetable = DeltaTriggerTimetable(delta, anchor=anchor)
+    assert _runs(timetable, len(expected), earliest=anchor) == expected
+    # Going backwards gives the same points.
+    for previous, current in zip(expected, expected[1:]):
+        assert timetable._get_prev(current) == previous
+
+
+def test_anchored_delta_finds_points_far_from_anchor():
+    timetable = DeltaTriggerTimetable(
+        dateutil.relativedelta.relativedelta(months=1), anchor=_paris(1990, 1, 31, 9)
+    )
+    assert timetable._align_to_prev(_paris(2026, 3, 1)) == _paris(2026, 2, 28, 9)
+    assert timetable._align_to_next(_paris(2026, 3, 1)) == _paris(2026, 3, 31, 9)
+
+
+@time_machine.travel(_paris(2026, 12, 13, 14, 37), tick=False)
+def test_anchored_delta_data_interval():
+    timetable = DeltaTriggerTimetable(
+        datetime.timedelta(days=3), interval=datetime.timedelta(days=3), anchor=GRID_ANCHOR
+    )
+    info = timetable.next_dagrun_info(
+        last_automated_data_interval=None,
+        restriction=TimeRestriction(earliest=GRID_ANCHOR, latest=None, catchup=False),
+    )
+    assert info == DagRunInfo.interval(_paris(2026, 12, 9, 9), _paris(2026, 12, 12, 9))
+
+
+@pytest.mark.parametrize(
+    ("delta", "kwargs", "message"),
+    [
+        pytest.param(
+            datetime.timedelta(days=3),
+            {"anchor": datetime.datetime(2026, 12, 3, 9)},
+            "anchor must be timezone-aware",
+            id="naive-anchor",
+        ),
+        pytest.param(
+            datetime.timedelta(),
+            {"anchor": GRID_ANCHOR},
+            "schedule interval must be positive",
+            id="zero-delta",
+        ),
+        pytest.param(
+            dateutil.relativedelta.relativedelta(months=1, days=-1),
+            {"anchor": GRID_ANCHOR},
+            "schedule interval must be positive",
+            id="mixed-signs",
+        ),
+        pytest.param(
+            dateutil.relativedelta.relativedelta(weekday=dateutil.relativedelta.FR),
+            {"anchor": GRID_ANCHOR},
+            "only supports a relativedelta with relative values",
+            id="weekday",
+        ),
+        pytest.param(
+            dateutil.relativedelta.relativedelta(days=1, hour=9),
+            {"anchor": GRID_ANCHOR},
+            "only supports a relativedelta with relative values",
+            id="absolute-hour",
+        ),
+        pytest.param(
+            dateutil.relativedelta.relativedelta(months=1, hours=1),
+            {"anchor": GRID_ANCHOR},
+            "does not support months or years combined with a part of a day",
+            id="months-and-hours",
+        ),
+        pytest.param(
+            datetime.timedelta(days=3),
+            {"late_start_grace": datetime.timedelta(hours=1)},
+            "can only be used with anchor",
+            id="grace-without-anchor",
+        ),
+        pytest.param(
+            datetime.timedelta(days=3),
+            {"anchor": GRID_ANCHOR, "late_start_grace": datetime.timedelta(minutes=4)},
+            "late_start_grace must be at least 0:05:00",
+            id="short-grace",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "create",
+    [
+        pytest.param(DeltaTriggerTimetable, id="core"),
+        pytest.param(
+            lambda *args, **kwargs: encode_and_decode(SdkDeltaTriggerTimetable(*args, **kwargs)), id="sdk"
+        ),
+    ],
+)
+def test_anchored_delta_invalid_arguments(create, delta, kwargs, message):
+    with pytest.raises(AirflowTimetableInvalid, match=message):
+        create(delta, **kwargs)
+
+
+def encode_and_decode(timetable: SdkDeltaTriggerTimetable | Timetable) -> Timetable:
+    # Go through JSON, as a Dag does when it is stored in the database.
+    return decode_timetable(json.loads(json.dumps(encode_timetable(timetable))))
+
+
+@pytest.mark.parametrize("cls", [DeltaTriggerTimetable, SdkDeltaTriggerTimetable])
+@pytest.mark.parametrize(
+    ("anchor", "encoded_anchor"),
+    [
+        pytest.param(
+            GRID_ANCHOR,
+            {"datetime": "2026-12-03T08:00:00+00:00", "timezone": "Europe/Paris"},
+            id="pendulum",
+        ),
+        pytest.param(
+            datetime.datetime(2026, 12, 3, 9, tzinfo=ZoneInfo("Europe/Paris")),
+            {"datetime": "2026-12-03T08:00:00+00:00", "timezone": "Europe/Paris"},
+            id="zoneinfo",
+        ),
+        pytest.param(
+            datetime.datetime(2026, 12, 3, 9, tzinfo=datetime.UTC),
+            {"datetime": "2026-12-03T09:00:00+00:00", "timezone": "UTC"},
+            id="utc",
+        ),
+        pytest.param(
+            datetime.datetime(
+                2026, 12, 3, 9, tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+            ),
+            {"datetime": "2026-12-03T03:30:00+00:00", "timezone": 19800},
+            id="fixed-offset",
+        ),
+    ],
+)
+def test_anchored_delta_serialization(cls, anchor, encoded_anchor):
+    timetable = cls(datetime.timedelta(days=3), anchor=anchor, late_start_grace=datetime.timedelta(hours=1))
+    assert encode_timetable(timetable) == {
+        "__type": "airflow.timetables.trigger.DeltaTriggerTimetable",
+        "__var": {
+            "delta": 259200.0,
+            "interval": 0.0,
+            "anchor": encoded_anchor,
+            "late_start_grace": 3600.0,
+        },
+    }
+
+    decoded = encode_and_decode(timetable)
+    assert isinstance(decoded, DeltaTriggerTimetable)
+    assert decoded.serialize() == encode_timetable(timetable)["__var"]
+    # Every point after the anchor is the same, including the ones in summer time.
+    expected = DeltaTriggerTimetable(datetime.timedelta(days=3), anchor=anchor)
+    assert _runs(decoded, 80, earliest=GRID_ANCHOR) == _runs(expected, 80, earliest=GRID_ANCHOR)
+
+
+def test_anchored_delta_description():
+    timetable = DeltaTriggerTimetable(datetime.timedelta(days=3), anchor=GRID_ANCHOR)
+    assert timetable.description == "Every 3 days, 0:00:00, counted from 2026-12-03 09:00:00+01:00"
+    assert DeltaTriggerTimetable(datetime.timedelta(days=3)).description == ""
+
+
+@pytest.mark.db_test
+def test_anchored_delta_due_run_survives_parsing(dag_maker, session):
+    """
+    Parsing a Dag recalculates its next run.
+
+    If this happens after a run comes due but before the scheduler creates it,
+    the run must not be skipped.
+    """
+    with time_machine.travel(_paris(2026, 12, 4), tick=False):
+        with dag_maker(
+            "anchored",
+            schedule=SdkDeltaTriggerTimetable(
+                datetime.timedelta(days=3),
+                anchor=GRID_ANCHOR,
+                late_start_grace=datetime.timedelta(minutes=5),
+            ),
+            start_date=_paris(2026, 12, 4),
+            catchup=False,
+            serialized=True,
+            session=session,
+        ):
+            pass
+    dag_model = dag_maker.dag_model
+    assert dag_model.next_dagrun_create_after == _paris(2026, 12, 6, 9)
+
+    with time_machine.travel(_paris(2026, 12, 6, 9, 1), tick=False):
+        dag_model.calculate_dagrun_date_fields(dag_maker.serialized_dag, reference_run=None)
+    assert dag_model.next_dagrun_create_after == _paris(2026, 12, 6, 9)
+
+    with time_machine.travel(_paris(2026, 12, 6, 14, 37), tick=False):
+        dag_model.calculate_dagrun_date_fields(dag_maker.serialized_dag, reference_run=None)
+    assert dag_model.next_dagrun_create_after == _paris(2026, 12, 9, 9)

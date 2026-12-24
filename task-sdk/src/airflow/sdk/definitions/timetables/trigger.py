@@ -25,6 +25,7 @@ import attrs
 from airflow.sdk.bases.timetable import BaseTimetable
 from airflow.sdk.definitions.timetables._cron import CronMixin
 from airflow.sdk.definitions.timetables._delta import DeltaMixin
+from airflow.sdk.exceptions import AirflowTimetableInvalid
 
 if TYPE_CHECKING:
     from dateutil.relativedelta import relativedelta
@@ -34,7 +35,7 @@ if TYPE_CHECKING:
 @attrs.define
 class DeltaTriggerTimetable(DeltaMixin, BaseTimetable):
     """
-    Timetable that triggers DAG runs according to a cron expression.
+    Timetable that triggers Dag runs according to a time delta.
 
     This is different from ``DeltaDataIntervalTimetable``, where the delta value
     specifies the *data interval* of a DAG run. With this timetable, the data
@@ -44,9 +45,28 @@ class DeltaTriggerTimetable(DeltaMixin, BaseTimetable):
 
     :param delta: How much time to wait between each run.
     :param interval: The data interval of each run. Default is 0.
+    :param anchor: A timezone-aware datetime. If given, runs are only scheduled
+        at ``anchor + k * delta``, so the schedule does not move after the Dag is
+        paused or the scheduler is down. Days and longer units keep the anchor's
+        wall-clock time across DST changes. The anchor does not limit when runs
+        start; use the Dag's *start_date* for that. If not given, *delta* is
+        added to the previous run.
+    :param late_start_grace: Only used with *anchor* and ``catchup=False``. How
+        late the most recent missed run may still start. If the run was missed
+        by more than this, it is skipped, and the next run is the next point in
+        the future. Must be at least 5 minutes, so a run is not skipped only
+        because the scheduler was busy when it came due. If not given, the most
+        recent missed run always starts, like in ``CronTriggerTimetable``.
     """
 
     interval: datetime.timedelta | relativedelta = attrs.field(kw_only=True, default=datetime.timedelta())
+    anchor: datetime.datetime | None = attrs.field(kw_only=True, default=None)
+    late_start_grace: datetime.timedelta | None = attrs.field(kw_only=True, default=None)
+
+    @anchor.validator
+    def _require_aware_anchor(self, attribute: attrs.Attribute, value: datetime.datetime | None) -> None:
+        if value is not None and value.utcoffset() is None:
+            raise AirflowTimetableInvalid(f"anchor must be timezone-aware, not {value!r}")
 
 
 @attrs.define

@@ -33,6 +33,7 @@ from airflow._shared.serialization import (
     OLD_TYPE,
     OLD_TYPE_TO_FULL_QUALNAME,
 )
+from airflow._shared.timezones.timezone import parse_timezone
 from airflow.serialization.definitions.assets import (
     SerializedAsset,
     SerializedAssetAlias,
@@ -86,6 +87,12 @@ def decode_interval(value: int | dict) -> datetime.timedelta | dateutil.relative
     if isinstance(value, dict):
         return decode_relativedelta(value)
     return datetime.timedelta(seconds=value)
+
+
+def decode_anchor(value: dict[str, Any] | None) -> datetime.datetime | None:
+    if value is None:
+        return None
+    return parse_timezone(value["timezone"]).convert(datetime.datetime.fromisoformat(value["datetime"]))
 
 
 def decode_run_immediately(value: bool | float) -> bool | datetime.timedelta:

@@ -111,6 +111,48 @@ arguments, a triggered Dag run's data interval spans the specified duration, and
     def example_dag():
         pass
 
+By default, the delta is added to the previous run. With ``catchup=False``, this means the schedule moves
+when a run is missed: if a Dag runs every three days at 09:00, and you unpause it at 14:37 after a long pause,
+it runs at 14:37 from then on. Pass a timezone-aware ``anchor`` to keep the runs on a fixed grid instead:
+
+.. code-block:: python
+
+    from datetime import timedelta
+
+    import pendulum
+
+    from airflow.sdk import DeltaTriggerTimetable, dag
+
+
+    @dag(
+        # Runs every three days at 09:00 in Paris, counted from 3 December 2026.
+        schedule=DeltaTriggerTimetable(
+            timedelta(days=3),
+            anchor=pendulum.datetime(2026, 12, 3, 9, tz="Europe/Paris"),
+            late_start_grace=timedelta(hours=1),
+        ),
+        start_date=pendulum.datetime(2026, 12, 3, tz="Europe/Paris"),
+        catchup=False,
+        ...,
+    )
+    def example_dag():
+        pass
+
+This is different from the cron expression ``0 9 */3 * *``, which starts to count again on the first day of
+each month.
+
+* The grid is ``anchor + k * delta``, also for times before the anchor. The Dag's ``start_date`` controls when
+  runs start.
+* If the delta is a whole number of days, or uses weeks, months, or years, runs keep the wall-clock time of the
+  anchor across DST changes. A run at a time that does not exist on that day is moved, but later runs are not. For
+  other deltas, such as 12 hours, the elapsed time between runs is constant.
+* A ``relativedelta`` can only have relative values, such as ``months=1``, and not absolute ones, such as
+  ``weekday=FR``.
+* With ``catchup=True``, each missed point on the grid gets a run. With ``catchup=False``, only the most recent
+  missed point gets a run, as with CronTriggerTimetable_. Set ``late_start_grace`` to skip that run too if it is
+  late by more than the given time. The minimum is 5 minutes, so that a run is not skipped only because the
+  scheduler was busy.
+
 
 .. _CronTriggerTimetable:
 
@@ -381,7 +423,7 @@ scheduled run time:
 
 - For CronTriggerTimetable_, the latest cron tick that is not after "now" and
   not before ``start_date``. For DeltaTriggerTimetable_, pickup time itself —
-  a delta has no wall-clock tick to snap to.
+  a delta has no wall-clock tick to snap to, unless you set an ``anchor``.
 - For a data-interval timetable, the most recently completed interval whose end
   is not after "now".
 

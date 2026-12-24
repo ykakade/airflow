@@ -28,13 +28,14 @@ import structlog
 
 from airflow._shared.timezones.timezone import (
     coerce_datetime,
+    is_localized,
     make_aware,
     parse_timezone,
     utcnow,
 )
-from airflow.exceptions import InvalidPartitionKeyError
+from airflow.exceptions import AirflowTimetableInvalid, InvalidPartitionKeyError
 from airflow.timetables._cron import CronMixin
-from airflow.timetables._delta import DeltaMixin
+from airflow.timetables._delta import AnchoredGrid, DeltaMixin
 from airflow.timetables.base import DagRunInfo, DataInterval, Timetable
 from airflow.utils.strings import get_random_string
 
@@ -49,6 +50,8 @@ if TYPE_CHECKING:
     from airflow.utils.types import DagRunType
 
 log = structlog.get_logger()
+
+MIN_LATE_START_GRACE = datetime.timedelta(minutes=5)
 
 
 class _TriggerTimetable(Timetable):
@@ -68,6 +71,15 @@ class _TriggerTimetable(Timetable):
         if timedelta, if within that timedelta from past run.
         """
         raise NotImplementedError()
+
+    def _calc_earliest_without_catchup(self, now: DateTime) -> DateTime:
+        """
+        Find the earliest run that may still be scheduled when catchup is disabled.
+
+        By default, this is the most recent run not later than *now*, so only
+        older missed runs are skipped.
+        """
+        return self._align_to_prev(now)
 
     def _align_to_next(self, current: DateTime) -> DateTime:
         raise NotImplementedError()
@@ -95,7 +107,7 @@ class _TriggerTimetable(Timetable):
             else:
                 next_start_time = self._align_to_next(restriction.earliest)
         else:
-            start_time_candidates = [self._align_to_prev(coerce_datetime(utcnow()))]
+            start_time_candidates = [self._calc_earliest_without_catchup(coerce_datetime(utcnow()))]
             if last_automated_data_interval is not None:
                 start_time_candidates.append(self._get_next(last_automated_data_interval.end))
             elif restriction.earliest is None:
@@ -114,7 +126,7 @@ class _TriggerTimetable(Timetable):
 
 class DeltaTriggerTimetable(DeltaMixin, _TriggerTimetable):
     """
-    Timetable that triggers DAG runs according to a cron expression.
+    Timetable that triggers Dag runs according to a time delta.
 
     This is different from ``DeltaDataIntervalTimetable``, where the delta value
     specifies the *data interval* of a DAG run. With this timetable, the data
@@ -124,6 +136,18 @@ class DeltaTriggerTimetable(DeltaMixin, _TriggerTimetable):
 
     :param delta: How much time to wait between each run.
     :param interval: The data interval of each run. Default is 0.
+    :param anchor: A timezone-aware datetime. If given, runs are only scheduled
+        at ``anchor + k * delta``, so the schedule does not move after the Dag is
+        paused or the scheduler is down. Days and longer units keep the anchor's
+        wall-clock time across DST changes. The anchor does not limit when runs
+        start; use the Dag's *start_date* for that. If not given, *delta* is
+        added to the previous run.
+    :param late_start_grace: Only used with *anchor* and ``catchup=False``. How
+        late the most recent missed run may still start. If the run was missed
+        by more than this, it is skipped, and the next run is the next point in
+        the future. Must be at least 5 minutes, so a run is not skipped only
+        because the scheduler was busy when it came due. If not given, the most
+        recent missed run always starts, like in ``CronTriggerTimetable``.
     """
 
     def __init__(
@@ -131,29 +155,72 @@ class DeltaTriggerTimetable(DeltaMixin, _TriggerTimetable):
         delta: datetime.timedelta | relativedelta,
         *,
         interval: datetime.timedelta | relativedelta = datetime.timedelta(),
+        anchor: datetime.datetime | None = None,
+        late_start_grace: datetime.timedelta | None = None,
     ) -> None:
+        # These are checked here instead of in "validate" because an SDK timetable is only
+        # converted to this class during serialization, when "validate" is not called.
+        if late_start_grace is not None:
+            if anchor is None:
+                raise AirflowTimetableInvalid("late_start_grace can only be used with anchor")
+            if late_start_grace < MIN_LATE_START_GRACE:
+                raise AirflowTimetableInvalid(
+                    f"late_start_grace must be at least {MIN_LATE_START_GRACE}, not {late_start_grace}"
+                )
         super().__init__(delta)
         self._interval = interval
+        self._late_start_grace = late_start_grace
+        self._anchor: DateTime | None = None
+        self._grid: AnchoredGrid | None = None
+        if anchor is not None:
+            if not is_localized(anchor):
+                raise AirflowTimetableInvalid(f"anchor must be timezone-aware, not {anchor!r}")
+            self._anchor = coerce_datetime(anchor)
+            self._grid = AnchoredGrid(self._anchor, delta)
+            self.description = f"Every {self.summary}, counted from {self._anchor.isoformat(sep=' ')}"
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> Timetable:
-        from airflow.serialization.decoders import decode_interval
+        from airflow.serialization.decoders import decode_anchor, decode_interval
 
+        grace = data.get("late_start_grace")
         return cls(
             decode_interval(data["delta"]),
             interval=decode_interval(data["interval"]),
+            anchor=decode_anchor(data.get("anchor")),
+            late_start_grace=None if grace is None else datetime.timedelta(seconds=grace),
         )
 
     def serialize(self) -> dict[str, Any]:
-        from airflow.serialization.encoders import encode_interval
+        from airflow.serialization.encoders import encode_delta_trigger
 
-        return {
-            "delta": encode_interval(self._delta),
-            "interval": encode_interval(self._interval),
-        }
+        return encode_delta_trigger(
+            delta=self._delta,
+            interval=self._interval,
+            anchor=self._anchor,
+            late_start_grace=self._late_start_grace,
+        )
 
     def _calc_first_run(self) -> DateTime:
-        return self._align_to_prev(coerce_datetime(utcnow()))
+        return self._calc_earliest_without_catchup(coerce_datetime(utcnow()))
+
+    def _calc_earliest_without_catchup(self, now: DateTime) -> DateTime:
+        latest = self._align_to_prev(now)
+        if self._late_start_grace is not None and now - latest > self._late_start_grace:
+            return self._get_next(now)
+        return latest
+
+    def _get_next(self, current: DateTime) -> DateTime:
+        return super()._get_next(current) if self._grid is None else self._grid.after(current)
+
+    def _get_prev(self, current: DateTime) -> DateTime:
+        return super()._get_prev(current) if self._grid is None else self._grid.before(current)
+
+    def _align_to_next(self, current: DateTime) -> DateTime:
+        return super()._align_to_next(current) if self._grid is None else self._grid.at_or_after(current)
+
+    def _align_to_prev(self, current: DateTime) -> DateTime:
+        return super()._align_to_prev(current) if self._grid is None else self._grid.at_or_before(current)
 
 
 class CronTriggerTimetable(CronMixin, _TriggerTimetable):
