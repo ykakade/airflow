@@ -23,6 +23,7 @@ import os
 import signal
 import threading
 import time
+from multiprocessing import synchronize
 from multiprocessing.queues import SimpleQueue as SimpleQueueType
 from pathlib import Path
 from unittest import mock
@@ -35,7 +36,7 @@ import airflow.executors.local_executor as local_executor_module
 from airflow._shared.timezones import timezone
 from airflow.executors import workloads
 from airflow.executors.base_executor import BaseExecutor, ExecutorConf, get_execution_api_server_url
-from airflow.executors.local_executor import LocalExecutor, _run_worker
+from airflow.executors.local_executor import LocalExecutor, _run_worker, _SharedCounter
 from airflow.executors.workloads import WorkloadType
 from airflow.executors.workloads.base import BundleInfo
 from airflow.executors.workloads.callback import DEADLINE_CONTEXT_KEY, CallbackDTO
@@ -149,6 +150,32 @@ def _hold_workload(workload, **kwargs):
 def _run_blocking_worker(**kwargs):
     with mock.patch.object(BaseExecutor, "run_workload", autospec=True, side_effect=_hold_workload):
         _run_worker(**kwargs)
+
+
+def _run_marking_worker(**kwargs):
+    with mock.patch.object(
+        BaseExecutor,
+        "run_workload",
+        autospec=True,
+        side_effect=lambda workload, **_: Path(workload.token).touch(),
+    ):
+        _run_worker(**kwargs)
+
+
+def _increment_counter(counter, barrier, count):
+    barrier.wait(timeout=30)
+    for _ in range(count):
+        with counter:
+            value = counter.value
+            time.sleep(0)
+            counter.value = value + 1
+
+
+@pytest.fixture
+def use_start_method():
+    original = multiprocessing.get_start_method()
+    yield lambda method: multiprocessing.set_start_method(method, force=True)
+    multiprocessing.set_start_method(original, force=True)
 
 
 def _add_mock_worker(executor, mocker, pid):
@@ -1250,17 +1277,10 @@ class TestLocalExecutorBookkeeping:
     @pytest.mark.parametrize("start_method", ["fork", "spawn"])
     @pytest.mark.parametrize("kind", ["task", "callback", "connection"])
     @pytest.mark.execution_timeout(60)
-    def test_actual_worker_death_after_start_releases_slot(self, start_method, kind, mocker, tmp_path):
-        ctx = multiprocessing.get_context(start_method)
-        mocker.patch.object(
-            local_executor_module.multiprocessing,
-            "get_start_method",
-            autospec=True,
-            return_value=start_method,
-        )
-        mocker.patch.object(local_executor_module.multiprocessing, "Process", new=ctx.Process)
-        mocker.patch.object(local_executor_module.multiprocessing, "Value", new=ctx.Value)
-        mocker.patch.object(local_executor_module, "SimpleQueue", new=ctx.SimpleQueue)
+    def test_actual_worker_death_after_start_releases_slot(
+        self, start_method, kind, mocker, tmp_path, use_start_method
+    ):
+        use_start_method(start_method)
         mocker.patch.object(local_executor_module, "_run_worker", new=_run_blocking_worker)
         executor = LocalExecutor(parallelism=1)
         executor.start()
@@ -1301,6 +1321,56 @@ class TestLocalExecutorBookkeeping:
         finally:
             executor.terminate()
             executor.end()
+
+    @pytest.mark.parametrize("start_method", ["forkserver", "spawn"])
+    @pytest.mark.execution_timeout(60)
+    def test_worker_starts_after_named_semaphores_are_removed(
+        self, start_method, mocker, tmp_path, use_start_method
+    ):
+        """systemd-logind removes the user's named semaphores on logout (RemoveIPC=yes)."""
+        use_start_method(start_method)
+        make_name = mocker.spy(synchronize.SemLock, "_make_name")
+        mocker.patch.object(local_executor_module, "_run_worker", new=_run_marking_worker)
+        executor = LocalExecutor(parallelism=1)
+        executor.start()
+        for name in make_name.spy_return_list:
+            synchronize.sem_unlink(name)
+        workload = _make_task_workload()
+        marker = tmp_path / "ran"
+        workload.token = str(marker)
+        key = executor.get_workload_key(workload)
+        executor.queue_workload(workload, session=mock.create_autospec(Session, instance=True))
+        try:
+            executor.heartbeat()
+            deadline = time.monotonic() + 30
+            while key not in executor.event_buffer or key in executor.running:
+                assert time.monotonic() < deadline, "No worker ran the workload"
+                assert all(proc.exitcode in (None, 0) for proc in executor.workers.values()), (
+                    "Worker process failed to start"
+                )
+                executor.sync()
+                time.sleep(0.01)
+
+            assert marker.exists()
+            assert executor.event_buffer[key] == (State.SUCCESS, None)
+        finally:
+            executor.terminate()
+            executor.end()
+
+    @pytest.mark.parametrize("start_method", ["fork", "spawn"])
+    @pytest.mark.execution_timeout(60)
+    def test_shared_counter_excludes_other_processes(self, start_method):
+        ctx = multiprocessing.get_context(start_method)
+        counter = _SharedCounter()
+        barrier = ctx.Barrier(4)
+        procs = [ctx.Process(target=_increment_counter, args=(counter, barrier, 500)) for _ in range(4)]
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join()
+
+        assert [proc.exitcode for proc in procs] == [0] * 4
+        assert counter.value == 2000
 
 
 class TestLocalExecutorConnectionTestSupport:

@@ -32,7 +32,8 @@ import multiprocessing.sharedctypes
 import os
 import sys
 import threading
-from multiprocessing import Queue, SimpleQueue
+from multiprocessing import Queue
+from multiprocessing.queues import SimpleQueue
 from typing import TYPE_CHECKING
 
 import structlog
@@ -58,6 +59,57 @@ if TYPE_CHECKING:
     LocalResult = tuple[int, WorkloadKey, WorkloadState | None, Exception | None]
 
 
+class _PipeLock:
+    """
+    Lock shared with worker processes through file descriptors: whoever reads the byte in the pipe holds it.
+
+    With the ``spawn`` and ``forkserver`` start methods, a worker reopens a ``multiprocessing.Lock`` by its
+    name in ``/dev/shm``. systemd-logind deletes the names of a non-system user when that user logs out
+    (``RemoveIPC=yes``), and no new worker can start after that.
+    """
+
+    def __init__(self) -> None:
+        self._reader, self._writer = multiprocessing.Pipe(duplex=False)
+        self._release()
+
+    def _release(self) -> None:
+        os.write(self._writer.fileno(), b"\0")
+
+    def __enter__(self) -> None:
+        os.read(self._reader.fileno(), 1)
+
+    def __exit__(self, *args) -> None:
+        self._release()
+
+
+class _PipeLockContext:
+    """The part of a ``multiprocessing`` context that ``SimpleQueue`` uses."""
+
+    Lock = _PipeLock
+
+
+class _SharedCounter:
+    """Integer shared with worker processes. Hold the counter (``with counter:``) to update ``value``."""
+
+    def __init__(self) -> None:
+        self._value = multiprocessing.sharedctypes.RawValue(ctypes.c_uint, 0)
+        self._lock = _PipeLock()
+
+    def __enter__(self) -> None:
+        self._lock.__enter__()
+
+    def __exit__(self, *args) -> None:
+        self._lock.__exit__(*args)
+
+    @property
+    def value(self) -> int:
+        return self._value.value
+
+    @value.setter
+    def value(self, value: int) -> None:
+        self._value.value = value
+
+
 def _get_executor_process_title_prefix(team_name: str | None) -> str:
     """
     Build the process title prefix for LocalExecutor workers.
@@ -72,7 +124,7 @@ def _run_worker(
     logger_name: str,
     input: SimpleQueue[ExecutorWorkload | None],
     output: Queue[LocalResult],
-    unread_messages: multiprocessing.sharedctypes.Synchronized[int],
+    unread_messages: _SharedCounter,
     team_conf,
 ):
     import signal
@@ -143,7 +195,7 @@ class LocalExecutor(BaseExecutor):
     activity_queue: SimpleQueue[ExecutorWorkload | None]
     result_queue: SimpleQueue[LocalResult]
     workers: dict[int, multiprocessing.Process]
-    _unread_messages: multiprocessing.sharedctypes.Synchronized[int]
+    _unread_messages: _SharedCounter
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -169,16 +221,13 @@ class LocalExecutor(BaseExecutor):
         # We delay opening these queues until the start method mostly for unit tests. ExecutorLoader caches
         # instances, so each test reusues the same instance! (i.e. test 1 runs, closes the queues, then test 2
         # comes back and gets the same LocalExecutor instance, so we have to open new here.)
-        self.activity_queue = SimpleQueue()
-        self.result_queue = SimpleQueue()
+        self.activity_queue = SimpleQueue(ctx=_PipeLockContext)
+        self.result_queue = SimpleQueue(ctx=_PipeLockContext)
         self.workers = {}
         self._worker_tasks.clear()
         self._dispatch_counts.clear()
 
-        # Mypy sees this value as `SynchronizedBase[c_uint]`, but that isn't the right runtime type behaviour
-        # (it looks like an int to python)
-
-        self._unread_messages = multiprocessing.Value(ctypes.c_uint)
+        self._unread_messages = _SharedCounter()
 
         if self.is_mp_using_fork:
             # This creates the maximum number of worker processes (parallelism) at once
