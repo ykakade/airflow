@@ -22,6 +22,7 @@ import os
 from unittest import mock
 
 import pytest
+from sqlalchemy import select
 
 from airflow.cli import cli_parser
 from airflow.cli.commands import dag_processor_command
@@ -31,10 +32,12 @@ from airflow.exceptions import AirflowConfigException
 from airflow.jobs.dag_processor_job_runner import DagProcessorJobRunner
 from airflow.jobs.job import Job
 from airflow.models.dagbundle import DagBundleModel
+from airflow.models.pool import Pool
+from airflow.models.team import Team
 from airflow.utils.session import create_session
 
 from tests_common.test_utils.config import conf_vars
-from tests_common.test_utils.db import clear_db_dag_bundles
+from tests_common.test_utils.db import clear_db_dag_bundles, clear_db_jobs, clear_db_pools, clear_db_teams
 
 pytestmark = pytest.mark.db_test
 
@@ -57,6 +60,9 @@ def dag_bundles_with_teams():
         ),
     ):
         yield
+    clear_db_jobs()
+    clear_db_teams()
+    clear_db_pools()
 
 
 class TestDagProcessorCommand:
@@ -127,6 +133,25 @@ class TestDagProcessorCommand:
         dag_processor_command.dag_processor(args)
 
         assert mock_runner.call_args.kwargs["job"].team_names == ["team_a", "team_b"]
+
+    @conf_vars({("core", "load_examples"): "False"})
+    @mock.patch.object(DagFileProcessorManager, "run", autospec=True)
+    @pytest.mark.usefixtures("dag_bundles_with_teams")
+    def test_start_job_creates_the_missing_teams(self, mock_run):
+        """The job row references the teams, and it is written before the bundles are synced."""
+        with create_session() as session:
+            session.add(Team(name="team_a"))
+
+        dag_processor_command.dag_processor(self.parser.parse_args(["dag-processor"]))
+
+        mock_run.assert_called_once()
+        with create_session() as session:
+            job = session.scalar(select(Job).where(Job.job_type == "DagProcessorJob"))
+            assert job.team_names == ["team_a", "team_b"]
+            assert Team.get_all_team_names(session=session) == {"team_a", "team_b"}
+            assert session.scalars(select(Pool.team_name).where(Pool.team_name.is_not(None))).all() == [
+                "team_b"
+            ]
 
     @conf_vars({("core", "load_examples"): "False"})
     @mock.patch("airflow.cli.commands.dag_processor_command.DagProcessorJobRunner")

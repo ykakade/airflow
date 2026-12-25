@@ -85,9 +85,9 @@ an intentional removal. Commands must report failures with a nonzero exit status
 returning ``[]``. Unchanged bundle instances are reused. Failed bundle construction is retried with
 the same definition, without treating that bundle as removed. Correcting the definition is a
 configuration change, so publish the corrected bundle under a new name. Database synchronization is
-retried before applying changes to the runtime list. In multi-team mode, a bundle's team must
-already exist. Pre-create the team or run ``airflow teams sync`` against the published list;
-the next check retries the entire list.
+retried before applying changes to the runtime list. In multi-team mode, a bundle's team is
+created if it does not exist. A team name that is not valid rejects the entire list; see
+:ref:`multi-team-dag-bundles`.
 
 Unfiltered Dag processors reconcile bundle active state in the database on every check. Removed
 bundles are marked inactive, and the existing stale-Dag scan marks their Dags stale. For supported

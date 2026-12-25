@@ -78,14 +78,7 @@ def _extract_new_team_name(args):
 
 
 def _create_default_team_pool(team_name: str, *, session: Session) -> None:
-    Pool.create_or_update_pool(
-        name=Pool.get_default_team_pool_name(team_name),
-        slots=conf.getint("core", "default_pool_task_slot_count"),
-        description=f"Default pool for team '{team_name}'",
-        include_deferred=False,
-        team_name=team_name,
-        session=session,
-    )
+    Pool.create_or_update_pool(**Pool.get_default_team_pool_params(team_name), session=session)
 
 
 @cli_utils.action_cli

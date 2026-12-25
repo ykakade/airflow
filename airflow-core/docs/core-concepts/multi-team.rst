@@ -243,8 +243,9 @@ Syncing Teams from the Dag Bundle Config
 
 Creates a team for every ``team_name`` in the :ref:`Dag bundle config <multi-team-dag-bundles>` that the
 database does not have yet, so the bundle config can be the one place teams are declared instead of running
-``airflow teams create`` once per team. It also creates the default pool of any configured team that is
-missing one, including teams that already existed.
+``airflow teams create`` once per team. The Dag processor also creates these teams, so run this command when
+the teams must exist before the Dag processor starts. It also creates the default pool of any configured team
+that is missing one, including teams that already existed.
 
 .. _multi-team-teams-verify:
 
@@ -627,9 +628,13 @@ In this example:
 
 .. note::
 
-    The team specified in ``team_name`` must exist in the database before syncing the Dag bundles. Create the
-    teams first with ``airflow teams create``, or let ``airflow teams sync`` create them from this config
-    (see :ref:`multi-team-teams-sync`).
+    When the Dag processor syncs the Dag bundles to the database, it creates each team in ``team_name`` that
+    does not exist, together with its default pool. This also applies to bundles added while the Dag processor
+    is running. The name must satisfy the constraints described in `Teams`_ above; otherwise the sync fails.
+
+    A misspelled ``team_name`` therefore creates a new team. After you correct the name, remove the unwanted
+    team with ``airflow teams delete``. To see which teams a config would add, run
+    ``airflow teams sync --dry-run`` before you deploy it.
 
 How Scheduling Works
 --------------------

@@ -48,7 +48,8 @@ from airflow.dag_processing.bundles.base import (
 )
 from airflow.exceptions import AirflowConfigException
 from airflow.models.dagbundle import DagBundleModel
-from airflow.models.team import Team
+from airflow.models.pool import Pool
+from airflow.models.team import TEAM_NAME_PATTERN, Team, find_invalid_team_names
 from airflow.providers_manager import ProvidersManager
 from airflow.utils.log.logging_mixin import LoggingMixin
 from airflow.utils.session import NEW_SESSION, create_session, provide_session
@@ -679,22 +680,66 @@ def _sign_bundle_url(url: str, bundle_name: str) -> str:
     return serializer.dumps(payload)
 
 
-def _insert_bundles_if_missing(names: list[str], *, session: Session) -> None:
+def _insert_if_missing(
+    model: type[DagBundleModel | Team | Pool], rows: list[dict[str, Any]], *, key: str, session: Session
+) -> None:
     """
-    Insert ``DagBundleModel`` rows for ``names``, skipping names another transaction already inserted.
+    Insert ``rows`` of ``model``, skipping rows whose unique ``key`` another transaction already inserted.
 
-    Dag processors that start together with the same bundle config all find the same bundles
-    missing; a plain INSERT makes all but one fail on the primary key.
+    Dag processors that start together with the same bundle config all find the same rows
+    missing; a plain INSERT makes all but one fail on the unique key.
     """
     stmt: Any
     if (dialect_name := get_dialect_name(session)) == "postgresql":
-        stmt = postgresql_insert(DagBundleModel).on_conflict_do_nothing()
+        stmt = postgresql_insert(model).on_conflict_do_nothing()
     elif dialect_name == "mysql":
         # MySQL has no "do nothing"; setting the key to itself leaves the row unchanged.
-        stmt = mysql_insert(DagBundleModel).on_duplicate_key_update(name=DagBundleModel.name)
+        stmt = mysql_insert(model).on_duplicate_key_update({key: getattr(model, key)})
     else:
-        stmt = sqlite_insert(DagBundleModel).on_conflict_do_nothing()
-    session.execute(stmt, [{"name": name} for name in names])
+        stmt = sqlite_insert(model).on_conflict_do_nothing()
+    session.execute(stmt, rows)
+
+
+def get_or_create_teams(names: Collection[str], *, session: Session) -> dict[str, Team]:
+    """
+    Return the teams ``names`` by name, creating the missing ones as ``airflow teams create`` does.
+
+    A created team gets its default pool too: tasks of the team's Dags that use the default pool
+    are moved to it. A pool that already has that name is left as it is.
+    """
+
+    def load(names: Collection[str]) -> dict[str, Team]:
+        return {team.name: team for team in session.scalars(select(Team).where(Team.name.in_(names)))}
+
+    teams = load(names) if names else {}
+    # Sorted so that concurrent Dag processors take the key locks in the same order.
+    if not (missing := sorted(set(names) - teams.keys())):
+        return teams
+    if invalid := find_invalid_team_names(missing):
+        raise _bundle_item_exc(
+            f"Teams {invalid} do not exist and cannot be created: "
+            f"team names must match regex {TEAM_NAME_PATTERN}"
+        )
+    _insert_if_missing(Team, [{"name": name} for name in missing], key="name", session=session)
+    pools = []
+    for name in missing:
+        params = Pool.get_default_team_pool_params(name)
+        pools.append({"pool": params.pop("name"), **params})
+    _insert_if_missing(Pool, pools, key="pool", session=session)
+
+    teams |= load(missing)
+    # The insert skips a name the database treats as equal to a stored one (MySQL ignores case).
+    if colliding := sorted(set(missing) - teams.keys()):
+        raise _bundle_item_exc(
+            f"Teams {colliding} do not exist, and the database treats their names as equal to those of "
+            "other teams"
+        )
+    log.info(
+        "Teams %s were missing from the database and have been added with their default pools, "
+        "possibly by another Dag processor",
+        missing,
+    )
+    return teams
 
 
 class DagBundlesManager(LoggingMixin):
@@ -805,7 +850,9 @@ class DagBundlesManager(LoggingMixin):
         names_to_store = templates.keys() if bundle_instances is None else self._bundle_config.keys()
         # Sorted so that concurrent Dag processors take the key locks in the same order.
         if new_names := sorted(names_to_store - existing_names):
-            _insert_bundles_if_missing(new_names, session=session)
+            _insert_if_missing(
+                DagBundleModel, [{"name": name} for name in new_names], key="name", session=session
+            )
             for name in new_names:
                 self.log.info(
                     "Dag bundle %s was missing from the database and has been added, possibly by another "
@@ -840,14 +887,7 @@ class DagBundlesManager(LoggingMixin):
         }
 
         requested_teams = {config.team_name for config in self._bundle_config.values() if config.team_name}
-        teams = (
-            {team.name: team for team in session.scalars(select(Team).where(Team.name.in_(requested_teams)))}
-            if requested_teams
-            else {}
-        )
-        for team_name in requested_teams:
-            if team_name not in teams:
-                raise _bundle_item_exc(f"Team '{team_name}' does not exist")
+        teams = get_or_create_teams(requested_teams, session=session)
 
         for name, config in self._bundle_config.items():
             team = teams.get(config.team_name) if config.team_name else None
@@ -1194,7 +1234,7 @@ class DagBundlesManager(LoggingMixin):
     def refresh(self) -> None:
         """Refresh this manager's bundle configuration from the process source when due."""
         # The Dag processor adopts a list only after writing it to the database, so a bundle the
-        # database rejected, such as one with a missing team, can still be corrected.
+        # database rejected, such as one with an invalid team name, can still be corrected.
         source = _get_bundle_config_source()
         source.refresh(self._snapshot)
         snapshot = source.loadable()

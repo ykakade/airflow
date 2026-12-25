@@ -30,6 +30,7 @@ from airflow.dag_processing.bundles.manager import (
     check_http_bundle_config_supported,
     get_configured_bundle_names,
     get_configured_bundle_team_names,
+    get_or_create_teams,
 )
 from airflow.dag_processing.health import check_processor_health
 from airflow.dag_processing.manager import DagBundleLoadError, DagFileProcessorManager
@@ -101,6 +102,9 @@ def _create_dag_processor_job_runner(args: Any) -> Iterator[DagProcessorJobRunne
                 ),
             )
         return
+    # The job row references its teams and is written before the bundle sync, which would create them.
+    with create_session() as session:
+        get_or_create_teams(job.team_names, session=session)
     yield DagProcessorJobRunner(
         job=job,
         processor=DagFileProcessorManager(

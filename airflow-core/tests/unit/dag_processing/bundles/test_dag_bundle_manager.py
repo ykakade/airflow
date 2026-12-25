@@ -48,6 +48,7 @@ from airflow.models.dag import DagModel
 from airflow.models.dag_version import DagVersion
 from airflow.models.dagbundle import DagBundleModel
 from airflow.models.errors import ParseImportError
+from airflow.models.pool import Pool
 from airflow.models.team import Team
 from airflow.sdk.importers import PythonDagImporter, get_importer_registry
 from airflow.utils.session import create_session
@@ -59,6 +60,7 @@ from tests_common.test_utils.db import (
     clear_db_dag_bundles,
     clear_db_dags,
     clear_db_import_errors,
+    clear_db_pools,
     clear_db_teams,
 )
 
@@ -480,6 +482,175 @@ def test_sync_bundles_to_db_when_another_processor_inserts_the_bundle_first(clea
         assert session.execute(
             select(DagBundleModel.name, DagBundleModel.active, DagBundleModel.template_params)
         ).all() == [("my-test-bundle", True, {})]
+
+
+@pytest.fixture
+def clear_db_with_teams(clear_db):
+    clear_db_teams()
+    clear_db_pools()
+    yield
+    clear_db_dag_bundles()
+    clear_db_teams()
+    clear_db_pools()
+
+
+def _get_team_pools(session):
+    return session.execute(
+        select(Pool.pool, Pool.slots, Pool.description, Pool.include_deferred, Pool.team_name)
+        .where(Pool.pool != Pool.DEFAULT_POOL_NAME)
+        .order_by(Pool.pool)
+    ).all()
+
+
+@pytest.mark.db_test
+@pytest.mark.parametrize("bundle_is_stored", [False, True])
+@conf_vars(
+    {
+        ("core", "LOAD_EXAMPLES"): "False",
+        ("core", "multi_team"): "True",
+        ("core", "default_pool_task_slot_count"): "7",
+        ("dag_processor", "dag_bundle_config_list"): json.dumps(
+            [*TEAM_BUNDLE_CONFIG, {**SECOND_BUNDLE_CONFIG[0], "team_name": "team-b"}]
+        ),
+    }
+)
+def test_sync_bundles_to_db_creates_missing_teams(clear_db_with_teams, session, bundle_is_stored):
+    session.add(Team(name="team-b"))
+    if bundle_is_stored:
+        session.add(DagBundleModel(name="team-bundle"))
+    session.commit()
+
+    DagBundlesManager().sync_bundles_to_db()
+
+    session.expire_all()
+    assert Team.get_all_team_names(session=session) == {"team-a", "team-b"}
+    assert {bundle.name: bundle.team_name for bundle in session.scalars(select(DagBundleModel))} == {
+        "team-bundle": "team-a",
+        "unscoped-bundle": None,
+        "second-bundle": "team-b",
+    }
+    # Only a created team gets a pool: a team that already existed is left as it is.
+    assert _get_team_pools(session) == [
+        ("default_pool_team-a", 7, "Default pool for team 'team-a'", False, "team-a")
+    ]
+
+
+@pytest.mark.db_test
+@conf_vars(
+    {
+        ("core", "LOAD_EXAMPLES"): "False",
+        ("core", "multi_team"): "True",
+        ("dag_processor", "dag_bundle_config_list"): json.dumps(TEAM_BUNDLE_CONFIG),
+    }
+)
+def test_sync_bundles_to_db_keeps_existing_pool_of_missing_team(clear_db_with_teams, session):
+    session.add(Pool(pool="default_pool_team-a", slots=3, description="Mine", include_deferred=True))
+    session.commit()
+
+    DagBundlesManager().sync_bundles_to_db()
+
+    session.expire_all()
+    assert Team.get_all_team_names(session=session) == {"team-a"}
+    assert _get_team_pools(session) == [("default_pool_team-a", 3, "Mine", True, None)]
+
+
+@pytest.mark.db_test
+@conf_vars({("core", "LOAD_EXAMPLES"): "False", ("core", "multi_team"): "True"})
+def test_sync_bundles_to_db_writes_nothing_when_a_missing_team_has_an_invalid_name(
+    clear_db_with_teams, session
+):
+    config = [*TEAM_BUNDLE_CONFIG, {**SECOND_BUNDLE_CONFIG[0], "team_name": "Team__B"}]
+    with conf_vars({("dag_processor", "dag_bundle_config_list"): json.dumps(config)}):
+        with pytest.raises(AirflowConfigException, match=r"Teams \['Team__B'\] do not exist and cannot be"):
+            DagBundlesManager().sync_bundles_to_db()
+
+    assert Team.get_all_team_names(session=session) == set()
+    assert _get_team_pools(session) == []
+    assert session.scalars(select(DagBundleModel.name)).all() == []
+
+
+@pytest.mark.db_test
+@pytest.mark.backend("mysql")
+@conf_vars(
+    {
+        ("core", "LOAD_EXAMPLES"): "False",
+        ("core", "multi_team"): "True",
+        ("dag_processor", "dag_bundle_config_list"): json.dumps(TEAM_BUNDLE_CONFIG),
+    }
+)
+def test_sync_bundles_to_db_rejects_missing_team_matching_stored_team_in_another_case(
+    clear_db_with_teams, session
+):
+    """MySQL compares names ignoring case, so the configured team cannot get a row of its own."""
+    session.add(Team(name="TEAM-A"))
+    session.commit()
+
+    with pytest.raises(AirflowConfigException, match="treats their names as equal to those of"):
+        DagBundlesManager().sync_bundles_to_db()
+
+    session.expire_all()
+    assert Team.get_all_team_names(session=session) == {"TEAM-A"}
+    assert _get_team_pools(session) == []
+
+
+@pytest.mark.db_test
+@conf_vars({("core", "LOAD_EXAMPLES"): "False", ("core", "multi_team"): "True"})
+def test_sync_bundles_to_db_accepts_a_stored_team_whose_name_is_no_longer_valid(clear_db_with_teams, session):
+    session.add(Team(name="team__a"))
+    session.commit()
+    config = [{**BASIC_BUNDLE_CONFIG[0], "team_name": "team__a"}]
+    with conf_vars({("dag_processor", "dag_bundle_config_list"): json.dumps(config)}):
+        DagBundlesManager().sync_bundles_to_db()
+
+    session.expire_all()
+    assert session.get(DagBundleModel, "my-test-bundle").team_name == "team__a"
+
+
+@pytest.mark.db_test
+@conf_vars(
+    {
+        ("core", "LOAD_EXAMPLES"): "False",
+        ("core", "multi_team"): "True",
+        ("dag_processor", "dag_bundle_config_list"): json.dumps(TEAM_BUNDLE_CONFIG),
+    }
+)
+def test_sync_bundles_to_db_when_another_processor_creates_the_team_first(clear_db_with_teams):
+    """Another Dag processor commits the same new team after this one finds it missing."""
+    with create_session() as session:
+        session.add_all([DagBundleModel(name="team-bundle"), DagBundleModel(name="unscoped-bundle")])
+
+    with create_session() as session:
+        scalars = session.scalars
+        other_processor_ran = False
+
+        def _scalars_then_other_processor_commits(statement, *args, **kwargs):
+            nonlocal other_processor_ran
+            result = scalars(statement, *args, **kwargs)
+            if not other_processor_ran and statement.column_descriptions[0]["entity"] is Team:
+                other_processor_ran = True
+                with create_session(scoped=False) as other_session:
+                    other_session.add(Team(name="team-a"))
+                    other_session.flush()
+                    other_session.add(
+                        Pool(
+                            pool="default_pool_team-a",
+                            slots=5,
+                            description="Other",
+                            include_deferred=False,
+                            team_name="team-a",
+                        )
+                    )
+            return result
+
+        with patch.object(
+            session, "scalars", autospec=True, side_effect=_scalars_then_other_processor_commits
+        ):
+            DagBundlesManager().sync_bundles_to_db(session=session)
+
+    assert other_processor_ran
+    with create_session() as session:
+        assert session.get(DagBundleModel, "team-bundle").team_name == "team-a"
+        assert _get_team_pools(session) == [("default_pool_team-a", 5, "Other", False, "team-a")]
 
 
 @pytest.fixture
@@ -2988,7 +3159,7 @@ def test_missing_bundle_lookup_recovers(
 )
 @conf_vars({("core", "multi_team"): "True"})
 @mock.patch.object(DagFileProcessorManager, "handle_removed_files", autospec=True)
-def test_reconcile_rejects_missing_team_and_accepts_correction(
+def test_reconcile_rejects_invalid_team_and_accepts_correction(
     mock_removed,
     dynamic_bundle_config,
     clear_db,
@@ -3001,7 +3172,7 @@ def test_reconcile_rejects_missing_team_and_accepts_correction(
     processor.prepare_bundles()
     retained = processor._dag_bundles[0]
     known_files = {retained.name: set()}
-    config = {**SECOND_BUNDLE_CONFIG[0], "team_name": "reload-missing-team"}
+    config = {**SECOND_BUNDLE_CONFIG[0], "team_name": "reload__invalid-team"}
     dynamic_bundle_config.write_text(json.dumps([config]))
     _expire_bundle_config_snapshot()
 
@@ -3038,6 +3209,26 @@ def test_reconcile_rejects_missing_team_and_accepts_correction(
     added = session.get(DagBundleModel, "second-bundle")
     assert added.active is True
     assert [owner.name for owner in added.teams] == [testing_team.name]
+
+
+@pytest.mark.db_test
+@conf_vars({("core", "multi_team"): "True"})
+def test_reconcile_creates_the_missing_team_of_an_added_bundle(
+    dynamic_bundle_config, clear_db_with_teams, session
+):
+    processor = DagFileProcessorManager(max_runs=1)
+    processor.prepare_bundles()
+    config = {**SECOND_BUNDLE_CONFIG[0], "team_name": "reload-new-team"}
+    dynamic_bundle_config.write_text(json.dumps([config]))
+    _expire_bundle_config_snapshot()
+
+    processor._reconcile_bundles(known_files={"my-test-bundle": set()})
+
+    assert [bundle.name for bundle in processor._dag_bundles] == ["second-bundle"]
+    session.expire_all()
+    assert session.get(DagBundleModel, "my-test-bundle").active is False
+    assert session.get(DagBundleModel, "second-bundle").team_name == "reload-new-team"
+    assert [pool.team_name for pool in _get_team_pools(session)] == ["reload-new-team"]
 
 
 @pytest.mark.db_test

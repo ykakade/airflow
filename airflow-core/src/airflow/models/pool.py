@@ -127,6 +127,19 @@ class Pool(Base):
         return f"default_pool_{team_name}"
 
     @staticmethod
+    def get_default_team_pool_params(team_name: str) -> dict[str, Any]:
+        """Return the :meth:`create_or_update_pool` arguments for the default pool of a new team."""
+        from airflow.configuration import conf
+
+        return {
+            "name": Pool.get_default_team_pool_name(team_name),
+            "slots": conf.getint("core", "default_pool_task_slot_count"),
+            "description": f"Default pool for team '{team_name}'",
+            "include_deferred": False,
+            "team_name": team_name,
+        }
+
+    @staticmethod
     @provide_session
     def create_or_update_pool(
         name: str,
