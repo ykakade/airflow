@@ -1,4 +1,8 @@
 {
+  "answers": {
+    "timedOut": "Timed out",
+    "title": "Answers in this try"
+  },
   "filters": {
     "body": "Body",
     "createdAt": "Created At",

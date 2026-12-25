@@ -1540,6 +1540,7 @@ class TestDBCleanup:
             "dag_processor_work_claim",  # cascade from job
             "deadline_alert",  # cascade from serialized_dag, which cascades from dag_version
             "dynamic_region",  # cascade from dag_run; archived with it, never aged out on its own
+            "hitl_answered_request",  # cascade from task_instance
             "hitl_detail",  # cascade from task_instance
             "hitl_detail_history",  # cascade from task_instance_history
             "job_team",  # cascade from job
@@ -1902,6 +1903,7 @@ class TestDBCleanup:
             "task_reschedule",
             "task_instance_note",
             "hitl_detail",
+            "hitl_answered_request",
         ]
         rows = {
             name: [dict(row) for row in session.execute(sa.text(f"SELECT * FROM {name}")).mappings()]

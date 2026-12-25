@@ -52,6 +52,8 @@ from airflow.api_fastapi.common.parameters import (
 )
 from airflow.api_fastapi.common.router import AirflowRouter
 from airflow.api_fastapi.core_api.datamodels.hitl import (
+    HITLAnswer,
+    HITLAnswerCollection,
     HITLDetail,
     HITLDetailCollection,
     HITLDetailHistory,
@@ -73,7 +75,7 @@ from airflow.api_fastapi.logging.decorators import action_logging
 from airflow.exceptions import ParamValidationError
 from airflow.models.dag_version import DagVersion
 from airflow.models.dagrun import DagRun
-from airflow.models.hitl import HITLDetail as HITLDetailModel, HITLUser
+from airflow.models.hitl import HITLAnsweredRequest, HITLDetail as HITLDetailModel, HITLUser
 from airflow.models.renderedtifields import load_legacy_rendered_fields
 from airflow.models.task_coordinates import TaskCoordinateResolver
 from airflow.models.taskinstance import TaskInstance as TI
@@ -420,6 +422,55 @@ def get_hitl_detail_try_detail(
             task_instance_history.hitl_detail,
             TaskCoordinateView(task_instance_history, TaskCoordinateResolver(dag_bag, session)),
         )
+    )
+
+
+@task_instances_hitl_router.get(
+    task_instance_hitl_path + "/tries/{try_number}/answers",
+    status_code=status.HTTP_200_OK,
+    responses=create_openapi_http_exception_doc(
+        [status.HTTP_400_BAD_REQUEST, status.HTTP_404_NOT_FOUND, status.HTTP_409_CONFLICT]
+    ),
+    dependencies=[
+        Depends(requires_access_dag(method="GET", access_entity=DagAccessEntity.HITL_DETAIL)),
+        Depends(requires_access_dag(method="GET", access_entity=DagAccessEntity.TASK_INSTANCE)),
+    ],
+)
+def get_hitl_answers(
+    dag_id: str,
+    dag_run_id: str,
+    task_id: str,
+    try_number: int,
+    session: SessionDep,
+    dag_bag: DagBagDep,
+    map_index: int = -1,
+    region_id: UUID | None = None,
+    region_index: int | None = None,
+) -> HITLAnswerCollection:
+    """Get every answered Human-in-the-loop request of a task instance try, oldest first."""
+    task_instance = _get_task_instance_with_hitl_detail(
+        dag_id=dag_id,
+        dag_run_id=dag_run_id,
+        task_id=task_id,
+        session=session,
+        dag_bag=dag_bag,
+        map_index=map_index,
+        try_number=try_number,
+        region_id=region_id,
+        region_index=region_index,
+    )
+    answers: list[HITLAnsweredRequest | HITLDetailModel] = list(
+        session.scalars(
+            select(HITLAnsweredRequest)
+            .where(HITLAnsweredRequest.ti_id == task_instance.id)
+            .order_by(HITLAnsweredRequest.created_at, HITLAnsweredRequest.id)
+        )
+    )
+    if task_instance.hitl_detail.response_received:
+        answers.append(task_instance.hitl_detail)
+    return HITLAnswerCollection(
+        hitl_answers=[HITLAnswer.model_validate(answer) for answer in answers],
+        total_entries=len(answers),
     )
 
 

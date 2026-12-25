@@ -833,6 +833,18 @@ export const UseTaskInstanceServiceGetHitlDetailTryDetailKeyFn = ({ dagId, dagRu
   taskId: string;
   tryNumber: number | null;
 }, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetHitlDetailTryDetailKey, ...(queryKey ?? [{ dagId, dagRunId, mapIndex, regionId, regionIndex, taskId, tryNumber }])];
+export type TaskInstanceServiceGetHitlAnswersDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getHitlAnswers>>;
+export type TaskInstanceServiceGetHitlAnswersQueryResult<TData = TaskInstanceServiceGetHitlAnswersDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
+export const useTaskInstanceServiceGetHitlAnswersKey = "TaskInstanceServiceGetHitlAnswers";
+export const UseTaskInstanceServiceGetHitlAnswersKeyFn = ({ dagId, dagRunId, mapIndex, regionId, regionIndex, taskId, tryNumber }: {
+  dagId: string;
+  dagRunId: string;
+  mapIndex: number;
+  regionId?: string | null | undefined;
+  regionIndex?: number | null | undefined;
+  taskId: string;
+  tryNumber: number;
+}, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetHitlAnswersKey, ...(queryKey ?? [{ dagId, dagRunId, mapIndex, regionId, regionIndex, taskId, tryNumber }])];
 export type TaskInstanceServiceGetHitlDetailsDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getHitlDetails>>;
 export type TaskInstanceServiceGetHitlDetailsQueryResult<TData = TaskInstanceServiceGetHitlDetailsDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
 export const useTaskInstanceServiceGetHitlDetailsKey = "TaskInstanceServiceGetHitlDetails";

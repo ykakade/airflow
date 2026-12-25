@@ -21,7 +21,8 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from uuid import UUID
 
 import sqlalchemy as sa
-from sqlalchemy import Boolean, ForeignKeyConstraint, String, Text, Uuid, func, literal
+import uuid6
+from sqlalchemy import Boolean, ForeignKeyConstraint, Index, String, Text, Uuid, func, literal
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -97,12 +98,28 @@ class HITLUser(TypedDict):
     name: str
 
 
-class HITLDetailPropertyMixin:
-    """The property part of HITLDetail and HITLDetailHistory."""
+class HITLDetailMixin:
+    """The request and response columns shared by HITLDetail and HITLAnsweredRequest."""
 
-    responded_at: datetime | None
-    responded_by: dict[str, Any] | None
-    assignees: list[dict[str, str]] | None
+    # User Request Detail
+    options: Mapped[dict] = mapped_column(sa.JSON(), nullable=False)
+    subject: Mapped[str] = mapped_column(Text, nullable=False)
+    body: Mapped[str | None] = mapped_column(Text, nullable=True)
+    defaults: Mapped[dict | None] = mapped_column(sa.JSON(), nullable=True)
+    multiple: Mapped[bool | None] = mapped_column(Boolean, unique=False, default=False, nullable=True)
+    params: Mapped[dict] = mapped_column(sa.JSON(), nullable=False, default={})
+    assignees: Mapped[list[dict[str, str]] | None] = mapped_column(sa.JSON(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=timezone.utcnow, nullable=False)
+
+    # Response Content Detail
+    responded_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    responded_by: Mapped[dict | None] = mapped_column(sa.JSON(), nullable=True)
+    chosen_options: Mapped[list[str] | None] = mapped_column(
+        sa.JSON(),
+        nullable=True,
+        default=None,
+    )
+    params_input: Mapped[dict] = mapped_column(sa.JSON(), nullable=False, default={})
 
     @hybrid_property
     def response_received(self) -> bool:
@@ -150,7 +167,7 @@ class HITLDetailPropertyMixin:
         )
 
 
-class HITLDetail(Base, HITLDetailPropertyMixin):
+class HITLDetail(Base, HITLDetailMixin):
     """Human-in-the-loop request and corresponding response."""
 
     __tablename__ = "hitl_detail"
@@ -160,27 +177,8 @@ class HITLDetail(Base, HITLDetailPropertyMixin):
         nullable=False,
     )
 
-    # User Request Detail
-    options: Mapped[dict] = mapped_column(sa.JSON(), nullable=False)
-    subject: Mapped[str] = mapped_column(Text, nullable=False)
-    body: Mapped[str | None] = mapped_column(Text, nullable=True)
-    defaults: Mapped[dict | None] = mapped_column(sa.JSON(), nullable=True)
-    multiple: Mapped[bool | None] = mapped_column(Boolean, unique=False, default=False, nullable=True)
-    params: Mapped[dict] = mapped_column(sa.JSON(), nullable=False, default={})
-    assignees: Mapped[list[dict[str, str]] | None] = mapped_column(sa.JSON(), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=timezone.utcnow, nullable=False)
     # Sent by the Task SDK client with the request, so a retried POST can be told from a new request.
     idempotency_key: Mapped[UUID | None] = mapped_column(Uuid(), nullable=True)
-
-    # Response Content Detail
-    responded_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
-    responded_by: Mapped[dict | None] = mapped_column(sa.JSON(), nullable=True)
-    chosen_options: Mapped[list[str] | None] = mapped_column(
-        sa.JSON(),
-        nullable=True,
-        default=None,
-    )
-    params_input: Mapped[dict] = mapped_column(sa.JSON(), nullable=False, default={})
     task_instance = relationship(
         "TaskInstance",
         lazy="joined",
@@ -231,6 +229,36 @@ class HITLDetail(Base, HITLDetailPropertyMixin):
             return False
         return ti.next_method is None or (
             ti.scheduled_dttm is not None and self.created_at >= ti.scheduled_dttm
+        )
+
+
+class HITLAnsweredRequest(Base, HITLDetailMixin):
+    """An answered request that its task instance has since replaced by asking again in the same try."""
+
+    __tablename__ = "hitl_answered_request"
+    id: Mapped[UUID] = mapped_column(Uuid(), primary_key=True, default=uuid6.uuid7)
+    ti_id: Mapped[UUID] = mapped_column(Uuid(), nullable=False)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            (ti_id,),
+            ["task_instance.id"],
+            name="hitl_answered_request_ti_fkey",
+            ondelete="CASCADE",
+            onupdate="CASCADE",
+        ),
+        Index("idx_hitl_answered_request_ti_id", ti_id),
+    )
+
+    @classmethod
+    def from_hitl_detail(cls, hitl_detail: HITLDetail) -> HITLAnsweredRequest:
+        """Copy the request and its response before ``hitl_detail`` is rewritten."""
+        return cls(
+            **{
+                column.name: getattr(hitl_detail, column.name)
+                for column in cls.__table__.columns
+                if column.name != "id"
+            }
         )
 
 

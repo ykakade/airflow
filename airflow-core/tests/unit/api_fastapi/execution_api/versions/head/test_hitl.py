@@ -25,7 +25,7 @@ from sqlalchemy import select
 from uuid6 import uuid7
 
 from airflow._shared.timezones.timezone import convert_to_utc
-from airflow.models.hitl import HITLDetail
+from airflow.models.hitl import HITLAnsweredRequest, HITLDetail
 
 if TYPE_CHECKING:
     from fastapi.testclient import TestClient
@@ -162,10 +162,10 @@ def test_upsert_hitl_detail(
 
 
 @pytest.mark.parametrize(
-    ("same_key", "expected_chosen_options"),
+    ("same_key", "expected_chosen_options", "expected_kept_answers"),
     [
-        pytest.param(True, ["Approve"], id="retry-of-the-stored-request"),
-        pytest.param(False, None, id="new-request"),
+        pytest.param(True, ["Approve"], [], id="retry-of-the-stored-request"),
+        pytest.param(False, None, [["Approve"]], id="new-request"),
     ],
 )
 def test_upsert_hitl_detail_keeps_the_answer_to_a_retried_request(
@@ -174,6 +174,7 @@ def test_upsert_hitl_detail_keeps_the_answer_to_a_retried_request(
     session: Session,
     same_key: bool,
     expected_chosen_options: list[str] | None,
+    expected_kept_answers: list[list[str]],
 ) -> None:
     ti = create_task_instance()
     session.commit()
@@ -204,6 +205,90 @@ def test_upsert_hitl_detail_keeps_the_answer_to_a_retried_request(
     assert hitl_detail.idempotency_key == second_key
     # created_at decides whether a resumed run is waiting, so a retry must not move it.
     assert (hitl_detail.created_at == first_created_at) is same_key
+    kept_answers = session.scalars(
+        select(HITLAnsweredRequest.chosen_options).where(HITLAnsweredRequest.ti_id == ti.id)
+    ).all()
+    assert kept_answers == expected_kept_answers
+
+
+def test_upsert_hitl_detail_keeps_each_answered_request_of_the_try(
+    client: TestClient, create_task_instance: CreateTaskInstance, session: Session
+) -> None:
+    ti = create_task_instance()
+    session.commit()
+
+    def ask(subject: str, when: datetime) -> None:
+        with time_machine.travel(when, tick=False):
+            response = client.post(
+                f"/execution/hitlDetails/{ti.id}",
+                json={
+                    "ti_id": str(ti.id),
+                    "subject": subject,
+                    "body": f"{subject} body",
+                    "options": ["Approve", "Reject"],
+                    "defaults": ["Reject"],
+                    "params": {"note": ""},
+                    "assigned_users": [{"id": "1", "name": "Ana"}, {"id": "2", "name": "Luis"}],
+                },
+            )
+        assert response.status_code == 201
+
+    def answer(user: dict[str, str], option: str, when: datetime) -> None:
+        session.expire_all()
+        detail = session.scalars(select(HITLDetail).where(HITLDetail.ti_id == ti.id)).one()
+        detail.responded_by = user
+        detail.responded_at = when
+        detail.chosen_options = [option]
+        detail.params_input = {"note": f"from {user['name']}"}
+        session.commit()
+
+    times = [convert_to_utc(datetime(2025, 7, 1, hour)) for hour in range(5)]
+    ask("Replaced before anyone answered", times[0])
+    ask("First approval", times[0])
+    answer({"id": "1", "name": "Ana"}, "Approve", times[1])
+    ask("Second approval", times[2])
+    answer({"id": "2", "name": "Luis"}, "Reject", times[3])
+    ask("Third approval", times[4])
+
+    session.expire_all()
+    kept = session.scalars(
+        select(HITLAnsweredRequest)
+        .where(HITLAnsweredRequest.ti_id == ti.id)
+        .order_by(HITLAnsweredRequest.created_at)
+    ).all()
+    assert [
+        {column.name: getattr(row, column.name) for column in HITLAnsweredRequest.__table__.columns}
+        for row in kept
+    ] == [
+        {
+            "id": row.id,
+            "ti_id": ti.id,
+            "subject": subject,
+            "body": f"{subject} body",
+            "options": ["Approve", "Reject"],
+            "defaults": ["Reject"],
+            "multiple": False,
+            "params": {"note": ""},
+            "assignees": [{"id": "1", "name": "Ana"}, {"id": "2", "name": "Luis"}],
+            "created_at": created_at,
+            "responded_at": responded_at,
+            "responded_by": user,
+            "chosen_options": chosen_options,
+            "params_input": {"note": f"from {user['name']}"},
+        }
+        for row, subject, created_at, responded_at, user, chosen_options in zip(
+            kept,
+            ["First approval", "Second approval"],
+            [times[0], times[2]],
+            [times[1], times[3]],
+            [{"id": "1", "name": "Ana"}, {"id": "2", "name": "Luis"}],
+            [["Approve"], ["Reject"]],
+            strict=True,
+        )
+    ]
+    current = session.scalars(select(HITLDetail).where(HITLDetail.ti_id == ti.id)).one()
+    assert current.subject == "Third approval"
+    assert current.response_received is False
 
 
 def test_upsert_hitl_detail_with_empty_option(

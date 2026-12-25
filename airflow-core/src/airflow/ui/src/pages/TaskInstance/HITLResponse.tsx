@@ -26,6 +26,7 @@ import {
 
 import { ProgressBar } from "src/system-components";
 
+import { HITLAnswerHistory } from "src/components/HITLReview/HITLAnswerHistory";
 import { TaskTrySelect } from "src/components/TaskTrySelect";
 
 import { SearchParamsKeys } from "src/constants/searchParams";
@@ -99,6 +100,7 @@ export const HITLResponse = () => {
           taskInstance={taskInstance}
         />
       )}
+      <HITLAnswerHistory hitlDetail={hitlDetail} />
       <HITLResponseForm hitlDetail={hitlDetail} key={hitlDetail.created_at} />
     </Box>
   );

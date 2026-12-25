@@ -23,6 +23,7 @@ import type { HITLDetail } from "openapi/requests/types.gen.ts";
 
 import { HITLResponseForm } from "src/pages/HITLTaskInstances/HITLResponseForm.tsx";
 
+import { HITLAnswerHistory } from "./HITLAnswerHistory.tsx";
 import { HITLReviewDetailSummary } from "./HITLReviewDetailSummary.tsx";
 
 export const HITLReviewDetail = ({
@@ -49,6 +50,8 @@ export const HITLReviewDetail = ({
   return (
     <VStack alignItems="stretch" gap={4}>
       <HITLReviewDetailSummary detail={detail} onOpenTask={onOpenTask} />
+
+      <HITLAnswerHistory hitlDetail={detail} />
 
       <HITLResponseForm
         hitlDetail={detail}

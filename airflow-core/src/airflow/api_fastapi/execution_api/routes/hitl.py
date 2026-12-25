@@ -33,7 +33,7 @@ from airflow.api_fastapi.execution_api.datamodels.hitl import (
     UpdateHITLDetailPayload,
 )
 from airflow.api_fastapi.execution_api.security import ExecutionAPIRoute, require_auth
-from airflow.models.hitl import HITLDetail
+from airflow.models.hitl import HITLAnsweredRequest, HITLDetail
 from airflow.models.taskinstance import TaskInstance as TI
 
 router = VersionedAPIRouter(
@@ -69,8 +69,9 @@ def upsert_hitl_detail(
        the request part is refreshed from the payload and the HITLDetail is returned.
        This situation occurs when a task instance is cleared before a response is received.
     3. If a HITLOperator task instance has both a HITLDetail and a response section,
-       the request part is refreshed, the existing response is removed, and the HITLDetail is returned.
-       This happens when a task instance is cleared after a response has been received.
+       the answered request is copied to HITLAnsweredRequest, the request part is refreshed, the existing
+       response is removed, and the HITLDetail is returned.
+       This happens when a task asks again in the same try after a response has been received.
        This design ensures that each task instance has only one HITLDetail.
     """
     request_part = {
@@ -102,8 +103,8 @@ def upsert_hitl_detail(
         hitl_detail_model = HITLDetail(ti_id=task_instance_id, **request_part)
     else:
         if hitl_detail_model.response_received:
-            # Cleanup the response part of HITLDetail as we only store one response for one task instance.
-            # It normally happens after retry, we keep only the latest response.
+            # hitl_detail holds only the latest request, so keep the answer it is about to lose.
+            session.add(HITLAnsweredRequest.from_hitl_detail(hitl_detail_model))
             hitl_detail_model.responded_by = None
             hitl_detail_model.responded_at = None
             hitl_detail_model.chosen_options = None

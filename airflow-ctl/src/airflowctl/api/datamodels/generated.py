@@ -2879,6 +2879,35 @@ class ExternalViewResponse(BaseModel):
     destination: Annotated[Destination | None, Field(title="Destination")] = "nav"
 
 
+class HITLAnswer(BaseModel):
+    """
+    Schema for an answered Human-in-the-loop request.
+    """
+
+    options: Annotated[list[str], Field(min_length=1, title="Options")]
+    subject: Annotated[str, Field(title="Subject")]
+    body: Annotated[str | None, Field(title="Body")] = None
+    defaults: Annotated[list[str] | None, Field(title="Defaults")] = None
+    multiple: Annotated[bool | None, Field(title="Multiple")] = False
+    params: Annotated[dict[str, Any] | None, Field(title="Params")] = None
+    assigned_users: Annotated[list[HITLUser] | None, Field(title="Assigned Users")] = None
+    created_at: Annotated[datetime, Field(title="Created At")]
+    responded_by_user: HITLUser | None = None
+    responded_at: Annotated[datetime | None, Field(title="Responded At")] = None
+    chosen_options: Annotated[list[str] | None, Field(title="Chosen Options")] = None
+    params_input: Annotated[dict[str, Any] | None, Field(title="Params Input")] = None
+    response_received: Annotated[bool | None, Field(title="Response Received")] = False
+
+
+class HITLAnswerCollection(BaseModel):
+    """
+    Schema for the answered Human-in-the-loop requests of one task instance try.
+    """
+
+    hitl_answers: Annotated[list[HITLAnswer], Field(title="Hitl Answers")]
+    total_entries: Annotated[int, Field(title="Total Entries")]
+
+
 class HITLDetailResponse(BaseModel):
     """
     Response of updating a Human-in-the-loop detail.

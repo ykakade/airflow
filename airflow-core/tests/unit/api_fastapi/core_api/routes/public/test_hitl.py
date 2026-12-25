@@ -35,7 +35,7 @@ from airflow.api_fastapi.core_api.routes.public import hitl as hitl_routes
 from airflow.models.dag import DagModel
 from airflow.models.dagbundle import DagBundleModel
 from airflow.models.dynamic_region import DynamicRegion
-from airflow.models.hitl import HITLDetail
+from airflow.models.hitl import HITLAnsweredRequest, HITLDetail
 from airflow.models.log import Log
 from airflow.models.taskinstance import TaskInstance as TIModel
 from airflow.models.team import Team
@@ -510,6 +510,7 @@ def sample_update_payload() -> dict[str, Any]:
     [
         f"/dags/{DAG_ID}/dagRuns/test/taskInstances/{TASK_ID}/-1/hitlDetails",
         f"/dags/{DAG_ID}/dagRuns/test/taskInstances/{TASK_ID}/-1/hitlDetails/tries/0",
+        f"/dags/{DAG_ID}/dagRuns/test/taskInstances/{TASK_ID}/-1/hitlDetails/tries/0/answers",
         f"/dags/{DAG_ID}/dagRuns/test/hitlDetails",
         "/dags/~/dagRuns/~/hitlDetails",
     ],
@@ -1285,6 +1286,125 @@ class TestGetHITLDetailEndpoint:
         expected_hitl_detail_not_found_error_msg: str,
     ) -> None:
         response = test_client.get(f"{sample_ti_url_identifier}/hitlDetails")
+        assert response.status_code == 404
+        assert response.json() == {"detail": expected_hitl_detail_not_found_error_msg}
+
+
+class TestGetHITLAnswersEndpoint:
+    @staticmethod
+    def _add_answered_request(session: Session, ti_id, *, name: str, hour: int) -> None:
+        session.add(
+            HITLAnsweredRequest(
+                ti_id=ti_id,
+                options=["Approve", "Reject"],
+                subject=f"Ask {name}",
+                params={"input_1": 1},
+                assignees=[{"id": name, "name": name}],
+                created_at=DEFAULT_CREATED_AT + timedelta(hours=hour),
+                responded_at=DEFAULT_CREATED_AT + timedelta(hours=hour, minutes=5),
+                responded_by={"id": name, "name": name},
+                chosen_options=["Approve"],
+                params_input={"input_1": 2},
+            )
+        )
+
+    @pytest.mark.parametrize(
+        ("current_answer", "expected_subjects"),
+        [
+            pytest.param({}, ["Ask ana", "Ask luis"], id="current-request-is-waiting"),
+            pytest.param(
+                {
+                    "responded_at": DEFAULT_CREATED_AT + timedelta(days=1),
+                    "chosen_options": ["Reject"],
+                    "responded_by": {"id": "eva", "name": "eva"},
+                },
+                ["Ask ana", "Ask luis", "This is subject"],
+                id="current-request-is-answered",
+            ),
+        ],
+    )
+    def test_lists_the_answers_of_the_try_oldest_first(
+        self,
+        test_client: TestClient,
+        sample_ti_url_identifier: str,
+        sample_hitl_detail: HITLDetail,
+        session: Session,
+        current_answer: dict[str, Any],
+        expected_subjects: list[str],
+    ) -> None:
+        self._add_answered_request(session, sample_hitl_detail.ti_id, name="luis", hour=2)
+        self._add_answered_request(session, sample_hitl_detail.ti_id, name="ana", hour=0)
+        for column, value in current_answer.items():
+            setattr(sample_hitl_detail, column, value)
+        session.commit()
+
+        response = test_client.get(f"{sample_ti_url_identifier}/hitlDetails/tries/0/answers")
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total_entries"] == len(expected_subjects)
+        assert [answer["subject"] for answer in body["hitl_answers"]] == expected_subjects
+        assert body["hitl_answers"][0] == {
+            "subject": "Ask ana",
+            "body": None,
+            "options": ["Approve", "Reject"],
+            "defaults": None,
+            "multiple": False,
+            "params": {"input_1": {"value": 1, "schema": {}, "description": None}},
+            "assigned_users": [{"id": "ana", "name": "ana"}],
+            "created_at": from_datetime_to_zulu_without_ms(DEFAULT_CREATED_AT),
+            "responded_at": from_datetime_to_zulu_without_ms(DEFAULT_CREATED_AT + timedelta(minutes=5)),
+            "responded_by_user": {"id": "ana", "name": "ana"},
+            "chosen_options": ["Approve"],
+            "params_input": {"input_1": 2},
+            "response_received": True,
+        }
+
+    @pytest.mark.parametrize(
+        ("try_number", "expected_subjects"), [(0, ["Ask ana"]), (1, ["Ask luis"])], ids=["old", "current"]
+    )
+    def test_keeps_the_answers_of_each_try_apart(
+        self,
+        test_client: TestClient,
+        sample_ti: TaskInstance,
+        sample_ti_url_identifier: str,
+        sample_hitl_detail: HITLDetail,
+        session: Session,
+        try_number: int,
+        expected_subjects: list[str],
+    ) -> None:
+        self._add_answered_request(session, sample_ti.id, name="ana", hour=0)
+        successor = sample_ti.prepare_db_for_next_try(session)
+        successor.try_number = 1
+        session.add(HITLDetail(ti_id=successor.id, options=["Approve"], subject="Current try"))
+        session.flush()
+        self._add_answered_request(session, successor.id, name="luis", hour=1)
+        session.commit()
+
+        response = test_client.get(f"{sample_ti_url_identifier}/hitlDetails/tries/{try_number}/answers")
+
+        assert response.status_code == 200
+        assert [answer["subject"] for answer in response.json()["hitl_answers"]] == expected_subjects
+
+    def test_should_respond_401(
+        self, unauthenticated_test_client: TestClient, sample_ti_url_identifier: str
+    ) -> None:
+        response = unauthenticated_test_client.get(f"{sample_ti_url_identifier}/hitlDetails/tries/0/answers")
+        assert response.status_code == 401
+
+    def test_should_respond_403(
+        self, unauthorized_test_client: TestClient, sample_ti_url_identifier: str
+    ) -> None:
+        response = unauthorized_test_client.get(f"{sample_ti_url_identifier}/hitlDetails/tries/0/answers")
+        assert response.status_code == 403
+
+    def test_should_respond_404_without_hitl_detail(
+        self,
+        test_client: TestClient,
+        sample_ti_url_identifier: str,
+        expected_hitl_detail_not_found_error_msg: str,
+    ) -> None:
+        response = test_client.get(f"{sample_ti_url_identifier}/hitlDetails/tries/0/answers")
         assert response.status_code == 404
         assert response.json() == {"detail": expected_hitl_detail_not_found_error_msg}
 

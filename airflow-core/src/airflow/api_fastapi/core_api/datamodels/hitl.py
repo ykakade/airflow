@@ -76,7 +76,7 @@ class HITLUser(BaseModel):
 
 
 class BaseHITLDetail(BaseModel):
-    """The common part within HITLDetail and HITLDetailHistory."""
+    """The common part within HITLDetail, HITLDetailHistory and HITLAnswer."""
 
     # User Request Detail
     options: list[str] = Field(min_length=1)
@@ -133,3 +133,14 @@ class HITLDetailHistory(BaseHITLDetail):
     """Schema for Human-in-the-loop detail history."""
 
     task_instance: TaskInstanceHistoryResponse
+
+
+class HITLAnswer(BaseHITLDetail):
+    """Schema for an answered Human-in-the-loop request."""
+
+
+class HITLAnswerCollection(BaseModel):
+    """Schema for the answered Human-in-the-loop requests of one task instance try."""
+
+    hitl_answers: list[HITLAnswer]
+    total_entries: int

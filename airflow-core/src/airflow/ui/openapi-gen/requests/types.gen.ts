@@ -1771,6 +1771,37 @@ export type FastAPIRootMiddlewareResponse = {
 };
 
 /**
+ * Schema for an answered Human-in-the-loop request.
+ */
+export type HITLAnswer = {
+    options: Array<(string)>;
+    subject: string;
+    body?: string | null;
+    defaults?: Array<(string)> | null;
+    multiple?: boolean;
+    params?: {
+        [key: string]: unknown;
+    };
+    assigned_users?: Array<HITLUser>;
+    created_at: string;
+    responded_by_user?: HITLUser | null;
+    responded_at?: string | null;
+    chosen_options?: Array<(string)> | null;
+    params_input?: {
+        [key: string]: unknown;
+    };
+    response_received?: boolean;
+};
+
+/**
+ * Schema for the answered Human-in-the-loop requests of one task instance try.
+ */
+export type HITLAnswerCollection = {
+    hitl_answers: Array<HITLAnswer>;
+    total_entries: number;
+};
+
+/**
  * Schema for Human-in-the-loop detail.
  */
 export type HITLDetail = {
@@ -5532,6 +5563,18 @@ export type GetHitlDetailTryDetailData = {
 };
 
 export type GetHitlDetailTryDetailResponse = HITLDetailHistory;
+
+export type GetHitlAnswersData = {
+    dagId: string;
+    dagRunId: string;
+    mapIndex: number;
+    regionId?: string | null;
+    regionIndex?: number | null;
+    taskId: string;
+    tryNumber: number;
+};
+
+export type GetHitlAnswersResponse = HITLAnswerCollection;
 
 export type GetHitlDetailsData = {
     /**
@@ -9304,6 +9347,41 @@ export type $OpenApiTs = {
                  * Successful Response
                  */
                 200: HITLDetailHistory;
+                /**
+                 * Bad Request
+                 */
+                400: HTTPExceptionResponse;
+                /**
+                 * Unauthorized
+                 */
+                401: HTTPExceptionResponse;
+                /**
+                 * Forbidden
+                 */
+                403: HTTPExceptionResponse;
+                /**
+                 * Not Found
+                 */
+                404: HTTPExceptionResponse;
+                /**
+                 * Conflict
+                 */
+                409: HTTPExceptionResponse;
+                /**
+                 * Validation Error
+                 */
+                422: HTTPValidationError;
+            };
+        };
+    };
+    '/api/v2/dags/{dag_id}/dagRuns/{dag_run_id}/taskInstances/{task_id}/{map_index}/hitlDetails/tries/{try_number}/answers': {
+        get: {
+            req: GetHitlAnswersData;
+            res: {
+                /**
+                 * Successful Response
+                 */
+                200: HITLAnswerCollection;
                 /**
                  * Bad Request
                  */

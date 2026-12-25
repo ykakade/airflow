@@ -74,7 +74,7 @@ def _clear(session):
 def ownership_session(session):
     """Hold the rows migration 0142 leaves behind for one archived and one current attempt."""
     from airflow.models.dagrun import DagRun
-    from airflow.models.hitl import HITLDetail
+    from airflow.models.hitl import HITLAnsweredRequest, HITLDetail
     from airflow.models.renderedtifields import LegacyRenderedTaskInstanceFields
     from airflow.models.taskinstance import (
         LegacyTaskDataOwner,
@@ -158,6 +158,17 @@ def ownership_session(session):
             params={},
             params_input={"answer": 1},
             created_at=NOW,
+        )
+    )
+    session.execute(
+        HITLAnsweredRequest.__table__.insert().values(
+            ti_id=HISTORY_ID,
+            options=["yes", "no"],
+            subject="earlier approval",
+            params={},
+            params_input={"answer": 0},
+            created_at=NOW,
+            responded_at=NOW,
         )
     )
     session.commit()

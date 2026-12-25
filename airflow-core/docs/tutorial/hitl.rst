@@ -253,6 +253,13 @@ calls involved (``~`` works as a wildcard for ``dag_id`` and ``dag_run_id``):
 again in the meantime (a retry, a clear, or an operator that pauses more than once in one run), the
 answer is refused with ``409`` instead of being applied to a request you did not read.
 
+To see who answered and when, call the endpoint below. It returns every answered request of one task
+instance try, oldest first. This is useful for a task that asks more than once in the same try, for
+example when it needs approval from two different people. The task instance's Required Actions tab shows
+the same list.
+
+``GET /api/v2/dags/{dag_id}/dagRuns/{dag_run_id}/taskInstances/{task_id}/{map_index}/hitlDetails/tries/{try_number}/answers``
+
 .. note::
 
     Keys in ``params_input`` must not be Airflow's reserved serialization keys (``__classname__``,

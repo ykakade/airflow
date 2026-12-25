@@ -49,6 +49,11 @@ vi.mock("src/hooks/useRequiredActionTabs", () => ({
   })),
 }));
 vi.mock("src/components/TaskTrySelect", () => ({ TaskTrySelect: () => undefined }));
+vi.mock("src/components/HITLReview/HITLAnswerHistory", () => ({
+  HITLAnswerHistory: ({ hitlDetail }: { readonly hitlDetail: { readonly subject: string } }) => (
+    <div>Answers next to: {hitlDetail.subject}</div>
+  ),
+}));
 vi.mock("../HITLTaskInstances/HITLResponseForm", () => ({
   HITLResponseForm: ({ hitlDetail }: { readonly hitlDetail: { readonly subject: string } }) => (
     <div>{hitlDetail.subject}</div>
@@ -369,6 +374,7 @@ describe("TaskInstance", () => {
     );
 
     expect(await screen.findByText("Response of try 2")).toBeVisible();
+    expect(screen.getByText("Answers next to: Response of try 2")).toBeVisible();
     expect(screen.getByText("retained-id")).toBeVisible();
     expect(screen.getByTestId("location").textContent).toContain(`/tasks/${TASK_A}/required_actions?`);
     expect(hitlTry).toHaveBeenCalledWith(expect.objectContaining({ regionId, regionIndex: 3, tryNumber: 2 }));
